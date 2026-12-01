@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LEDS_ROOT="${OMEN_RGB_LED_CLASS:-/sys/class/leds}"
+SYS_KBD="${OMEN_RGB_SYSFS:-/sys/devices/platform/omen_rgb_kbd}"
+BACKLIGHT="$LEDS_ROOT/hp::kbd_backlight/brightness"
+
+ZONE_NAMES=(
+  "left"
+  "middle-left"
+  "middle-right"
+  "right"
+)
+
+ZONE_LEDS=()
+for zone in "${ZONE_NAMES[@]}"; do
+  ZONE_LEDS+=("$LEDS_ROOT/hp:rgb:kbd_zoned_backlight-$zone")
+done
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  omen-rgb                          Show the current backlight and zone colors
+  omen-rgb status                   Show the current backlight and zone colors
+  omen-rgb off                      Turn the keyboard backlight off
+  omen-rgb -b, --brightness N       Set backlight brightness (0-100)
+  omen-rgb RRGGBB                   Set all four zones to the same color
+  omen-rgb Z0 Z1 Z2 Z3              Set each of the four zones separately
+  omen-rgb [-b N] [colors...]       Combine brightness and color changes
+
+Colors are six hexadecimal digits, with or without a leading '#':
+  omen-rgb ff0000
+  omen-rgb '#00ff88'
+  omen-rgb ff0000 00ff00 0000ff ffffff
+
+The driver uses the Linux LED class:
+  /sys/class/leds/hp::kbd_backlight
+  /sys/class/leds/hp:rgb:kbd_zoned_backlight-{left,middle-left,middle-right,right}
+
+The current user needs write access to those LED attributes. On NixOS, the
+provided module grants access to the configured group (wheel by default).
+USAGE
+}
+
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+require_driver() {
+  local led
+
+  [[ -e "$BACKLIGHT" ]] ||
+    die "omen_rgb_kbd is not loaded or $BACKLIGHT is missing"
+
+  for led in "${ZONE_LEDS[@]}"; do
+    [[ -e "$led/multi_intensity" ]] ||
+      die "missing LED class zone: $led/multi_intensity"
+  done
+}
+
+is_color() {
+  [[ "$1" =~ ^#?[0-9A-Fa-f]{6}$ ]]
+}
+
+normalize_color() {
+  local color="${1#\#}"
+  printf '%s' "${color,,}"
+}
+
+write_value() {
+  local file="$1"
+  local value="$2"
+
+  if ! printf '%s\n' "$value" >"$file" 2>/dev/null; then
+    die "cannot write to $file (run as root or check the udev group permissions)"
+  fi
+}
+
+write_zone_color() {
+  local index="$1"
+  local hex="$2"
+  local r=$((16#${hex:0:2}))
+  local g=$((16#${hex:2:2}))
+  local b=$((16#${hex:4:2}))
+
+  write_value "${ZONE_LEDS[$index]}/multi_intensity" "$r $g $b"
+}
+
+show_status() {
+  local i led r g b zone_brightness
+
+  require_driver
+
+  printf 'Brightness:      %s/100\n' "$(cat "$BACKLIGHT")"
+
+  for i in "${!ZONE_NAMES[@]}"; do
+    led="${ZONE_LEDS[$i]}"
+    read -r r g b <"$led/multi_intensity"
+    zone_brightness="$(cat "$led/brightness")"
+    printf 'Zone %-11s #%02x%02x%02x  (%s %s %s, brightness %s/255)\n' \
+      "${ZONE_NAMES[$i]}" "$r" "$g" "$b" "$r" "$g" "$b" "$zone_brightness"
+  done
+
+  if [[ -e "$SYS_KBD/brightness_raw" ]]; then
+    printf 'Raw brightness:  %s\n' "$(cat "$SYS_KBD/brightness_raw")"
+  fi
+  if [[ -e "$SYS_KBD/kbd_info" ]]; then
+    printf 'Keyboard probe:  %s\n' "$(cat "$SYS_KBD/kbd_info")"
+  fi
+}
+
+brightness=""
+colors=()
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    status)
+      show_status
+      exit 0
+      ;;
+    off)
+      brightness="0"
+      shift
+      ;;
+    -b|--brightness)
+      if (( $# < 2 )); then
+        die "missing value after $1"
+      fi
+      brightness="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      colors+=("$@")
+      break
+      ;;
+    -*)
+      usage >&2
+      exit 2
+      ;;
+    *)
+      colors+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$brightness" && ${#colors[@]} -eq 0 ]]; then
+  show_status
+  exit 0
+fi
+
+require_driver
+
+if [[ -n "$brightness" ]]; then
+  [[ "$brightness" =~ ^[0-9]+$ ]] || die "brightness must be an integer from 0 to 100"
+  (( 10#$brightness <= 100 )) || die "brightness must be an integer from 0 to 100"
+fi
+
+normalized_colors=()
+for color in "${colors[@]}"; do
+  is_color "$color" || die "invalid color '$color' (expected RRGGBB)"
+  normalized_colors+=("$(normalize_color "$color")")
+done
+
+if (( ${#normalized_colors[@]} != 0 && ${#normalized_colors[@]} != 1 && ${#normalized_colors[@]} != 4 )); then
+  die "provide either one color for all zones or exactly four zone colors"
+fi
+
+if (( ${#normalized_colors[@]} == 1 )); then
+  for i in "${!ZONE_NAMES[@]}"; do
+    write_zone_color "$i" "${normalized_colors[0]}"
+    printf 'Set %s to #%s\n' "${ZONE_NAMES[$i]}" "${normalized_colors[0]}"
+  done
+elif (( ${#normalized_colors[@]} == 4 )); then
+  for i in "${!ZONE_NAMES[@]}"; do
+    write_zone_color "$i" "${normalized_colors[$i]}"
+    printf 'Set %s to #%s\n' "${ZONE_NAMES[$i]}" "${normalized_colors[$i]}"
+  done
+fi
+
+if [[ -n "$brightness" ]]; then
+  write_value "$BACKLIGHT" "$brightness"
+  printf 'Set backlight brightness to %s/100\n' "$brightness"
+fi

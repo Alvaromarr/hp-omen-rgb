@@ -1,0 +1,38 @@
+# Kernel build artefacts
+*.o
+*.ko
+*.ko.xz
+*.ko.zst
+*.mod
+*.mod.c
+*.mod.o
+.*.cmd
+.tmp_versions/
+Module.symvers
+modules.order
+
+# Nix build output
+result
+result-*
+
+# Local development
+.agents/
+.aws/
+.codex/
+.direnv/
+.cache/
+
+# Editors and operating systems
+.DS_Store
+*.swp
+*~
+
+# Local credentials and secrets
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+secrets.*
